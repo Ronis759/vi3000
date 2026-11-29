@@ -24,8 +24,8 @@ android {
         applicationId = "top.vi3000.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.2.4"
+        versionCode = 18
+        versionName = "1.2.5"
     }
 
     signingConfigs {

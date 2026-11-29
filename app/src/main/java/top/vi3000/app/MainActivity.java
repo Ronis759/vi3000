@@ -40,6 +40,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.ProgressBar;
 import android.widget.Toast;
 
@@ -88,6 +89,24 @@ public class MainActivity extends Activity {
     private SwipeRefreshLayout swipe;
     private ProgressBar progress;
     private View errorView;
+    /** Сколько раз подряд главная страница не загрузилась. Статическое — переживает recreate(). */
+    private static int sConsecutiveFailures = 0;
+    /** Процесс отрисовки умер — этот WebView больше нельзя использовать, нужно пересоздание. */
+    private static boolean sRendererGone = false;
+    /** Сколько раз подряд можно автоматически пересоздавать активити при падении отрисовки. */
+    private static final int MAX_RENDERER_RECREATES = 3;
+    /** Пауза между автоматическими повторами загрузки на экране ошибки. */
+    private static final long AUTO_RETRY_DELAY_MS = 10000L;
+    /** Сколько секунд ждём загрузку страницы, прежде чем проверить сайт сами. */
+    private static final long LOAD_WATCHDOG_MS = 15000L;
+    private int autoRetrySecondsLeft;
+    private Runnable autoRetryTick;
+    private Runnable autoRetryRunnable;
+    /** Идёт загрузка главной страницы (для сторожевого таймера). */
+    private boolean mainLoadInProgress = false;
+    private int watchdogRounds = 0;
+    /** Повторная загрузка после ошибки — экран ошибки остаётся, пока страница грузится «за ним». */
+    private boolean retryLoadPending = false;
     private FrameLayout fullscreenContainer;
 
     private View customView;
@@ -152,12 +171,17 @@ public class MainActivity extends Activity {
         progress = findViewById(R.id.progress);
         errorView = findViewById(R.id.error_view);
         fullscreenContainer = findViewById(R.id.fullscreen_container);
+        sRendererGone = false;
 
         swipe.setColorSchemeColors(getColor(R.color.brand));
         swipe.setProgressBackgroundColorSchemeColor(getColor(R.color.bg_soft));
         applySystemBarPadding(swipe);
         applySystemBarPadding(errorView);
         swipe.setOnRefreshListener(() -> {
+            if (sRendererGone) {
+                recreate();
+                return;
+            }
             if (webView.getUrl() == null) {
                 loadStartPage();
             } else {
@@ -165,10 +189,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        findViewById(R.id.retry).setOnClickListener(v -> {
-            hideError();
-            loadStartPage();
-        });
+        findViewById(R.id.retry).setOnClickListener(v -> startRetryLoad());
 
         configureWebView();
 
@@ -488,17 +509,30 @@ public class MainActivity extends Activity {
                 if (url != null) {
                     currentPageUrl = url;
                 }
-                hideError();
-                showProgress(5);
+                // При повторной загрузке экран ошибки не прячем — страница грузится «за ним»,
+                // чтобы не мелькала служебная страница WebView.
+                if (!retryLoadPending) {
+                    hideError();
+                    showProgress(5);
+                }
                 injectShellSettings(view);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                // Загрузка завершилась (успешно или с ошибкой) — таймеру сторожить больше нечего.
+                mainLoadInProgress = false;
+                handler.removeCallbacks(loadWatchdog);
                 hideProgress();
                 swipe.setRefreshing(false);
                 if (!mainFrameFailed) {
+                    // Страница реально загрузилась — сбрасываем счётчик сбоев.
+                    sRendererGone = false;
+                    sConsecutiveFailures = 0;
+                    retryLoadPending = false;
                     hideError();
+                } else {
+                    retryLoadPending = false;
                 }
                 if (isTelevision) {
                     view.requestFocus();
@@ -520,6 +554,7 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
                     mainFrameFailed = true;
+                    sConsecutiveFailures++;
                     Log.w(TAG, "main frame error: " + error.getDescription());
                     showError();
                 }
@@ -532,6 +567,7 @@ public class MainActivity extends Activity {
                 if (failingUrl != null
                         && (failingUrl.equals(current) || failingUrl.equals(START_URL))) {
                     mainFrameFailed = true;
+                    sConsecutiveFailures++;
                     showError();
                 }
             }
@@ -539,13 +575,30 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, android.net.http.SslError error) {
                 handler.cancel();
-                showError();
+                // Экран ошибки показываем только когда упала сама страница,
+                // а не какой-то второстепенный ресурс.
+                if (error.getUrl() != null && error.getUrl().equals(view.getUrl())) {
+                    mainFrameFailed = true;
+                    sConsecutiveFailures++;
+                    Log.w(TAG, "ssl error on main frame: " + error);
+                    showError();
+                }
             }
 
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                Toast.makeText(MainActivity.this, R.string.error_title, Toast.LENGTH_LONG).show();
-                recreate();
+                Log.w(TAG, "renderer gone, didCrash="
+                        + (detail == null ? "unknown" : detail.didCrash())
+                        + ", failures=" + sConsecutiveFailures);
+                sRendererGone = true;
+                sConsecutiveFailures++;
+                // Первые пару раз пересоздаём активити, дальше показываем
+                // экран ошибки с автоповтором — без цикла «чёрный экран → recreate».
+                if (sConsecutiveFailures <= MAX_RENDERER_RECREATES) {
+                    recreate();
+                } else {
+                    showError();
+                }
                 return true;
             }
         });
@@ -680,7 +733,73 @@ public class MainActivity extends Activity {
 
     private void loadStartPage() {
         showProgress(5);
+        // Сторожевой таймер: если страница не загрузилась за 15 секунд,
+        // сами проверяем доступность сайта и показываем экран ошибки.
+        // Без этого при зависшем соединении WebView молчит неопределённо долго.
+        mainLoadInProgress = true;
+        watchdogRounds = 0;
+        handler.removeCallbacks(loadWatchdog);
+        handler.postDelayed(loadWatchdog, LOAD_WATCHDOG_MS);
         webView.loadUrl(START_URL);
+    }
+
+    private final Runnable loadWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            runLoadWatchdog();
+        }
+    };
+
+    private void runLoadWatchdog() {
+        if (!mainLoadInProgress) {
+            return;
+        }
+        watchdogRounds++;
+        if (watchdogRounds > 1) {
+            Log.w(TAG, "load watchdog: page still not loaded after probe, showing error");
+            showError();
+            return;
+        }
+        Log.w(TAG, "load watchdog: page not loaded in "
+                + (LOAD_WATCHDOG_MS / 1000) + "s, probing site...");
+        Thread probe = new Thread(() -> {
+            boolean reachable = siteReachable();
+            handler.post(() -> {
+                if (!mainLoadInProgress) {
+                    return;
+                }
+                if (reachable) {
+                    // Сайт живой, страница просто грузится дольше обычного —
+                    // даём ещё один круг.
+                    handler.postDelayed(loadWatchdog, LOAD_WATCHDOG_MS);
+                } else {
+                    Log.w(TAG, "load watchdog: site unreachable, showing error");
+                    showError();
+                }
+            });
+        });
+        probe.setDaemon(true);
+        probe.start();
+    }
+
+    /** Лёгкая проверка, что сервер vi3000.top отвечает. */
+    private boolean siteReachable() {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL("https://vi3000.top/").openConnection();
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(6000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestMethod("HEAD");
+            int code = connection.getResponseCode();
+            return code > 0 && code < 500;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
     }
 
     /**
@@ -1644,13 +1763,92 @@ public class MainActivity extends Activity {
     }
 
     private void showError() {
+        mainLoadInProgress = false;
+        handler.removeCallbacks(loadWatchdog);
+        stopAutoRetry();
         hideProgress();
         swipe.setRefreshing(false);
         errorView.setVisibility(View.VISIBLE);
+        View retryButton = findViewById(R.id.retry);
+        if (retryButton != null) {
+            retryButton.requestFocus();
+        }
+        startAutoRetry();
     }
 
     private void hideError() {
+        stopAutoRetry();
         errorView.setVisibility(View.GONE);
+    }
+
+    /** Автоповтор загрузки раз в 10 секунд, пока открыт экран ошибки. */
+    private void startAutoRetry() {
+        stopAutoRetry();
+        autoRetrySecondsLeft = (int) (AUTO_RETRY_DELAY_MS / 1000L);
+        updateErrorStatus();
+        autoRetryTick = () -> {
+            autoRetrySecondsLeft--;
+            if (autoRetrySecondsLeft > 0) {
+                updateErrorStatus();
+                handler.postDelayed(autoRetryTick, 1000L);
+            }
+        };
+        handler.postDelayed(autoRetryTick, 1000L);
+        autoRetryRunnable = this::performAutoRetry;
+        handler.postDelayed(autoRetryRunnable, AUTO_RETRY_DELAY_MS);
+    }
+
+    private void stopAutoRetry() {
+        if (autoRetryTick != null) {
+            handler.removeCallbacks(autoRetryTick);
+        }
+        if (autoRetryRunnable != null) {
+            handler.removeCallbacks(autoRetryRunnable);
+        }
+    }
+
+    private void updateErrorStatus() {
+        TextView status = findViewById(R.id.error_status);
+        if (status == null) {
+            return;
+        }
+        status.setText(isNetworkAvailable()
+                ? getString(R.string.error_status_site, autoRetrySecondsLeft)
+                : getString(R.string.error_status_net, autoRetrySecondsLeft));
+    }
+
+    private void performAutoRetry() {
+        if (errorView.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        if (sRendererGone) {
+            // WebView мёртв — пересоздаём активити целиком.
+            recreate();
+            return;
+        }
+        startRetryLoad();
+    }
+
+    /**
+     * Повторная попытка загрузки: экран ошибки остаётся на экране,
+     * страница грузится «за ним». Прячется сам при успешной загрузке.
+     */
+    private void startRetryLoad() {
+        if (sRendererGone) {
+            recreate();
+            return;
+        }
+        if (!isNetworkAvailable()) {
+            showError();
+            return;
+        }
+        stopAutoRetry();
+        retryLoadPending = true;
+        mainLoadInProgress = true;
+        watchdogRounds = 0;
+        handler.removeCallbacks(loadWatchdog);
+        handler.postDelayed(loadWatchdog, LOAD_WATCHDOG_MS);
+        webView.loadUrl(START_URL);
     }
 
     private boolean isNetworkAvailable() {

@@ -2,8 +2,10 @@
 <resources>
     <string name="app_name">VI3000</string>
 
-    <string name="error_title">Не удалось загрузить VI3000</string>
+    <string name="error_title">Нет связи с сайтом</string>
     <string name="error_text">Проверьте подключение к интернету\nи попробуйте снова.</string>
+    <string name="error_status_site">Сайт vi3000.top сейчас недоступен.\nПовтор через %1$d с…</string>
+    <string name="error_status_net">Нет подключения к интернету.\nПовтор через %1$d с…</string>
     <string name="error_retry">Повторить</string>
 
     <string name="exit_title">Выход</string>
