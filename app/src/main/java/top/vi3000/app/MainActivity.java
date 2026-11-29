@@ -288,7 +288,9 @@ public class MainActivity extends Activity {
 
             @Override
             public void onNoUpdate() {
-                Toast.makeText(MainActivity.this, "У вас актуальная версия", Toast.LENGTH_LONG).show();
+                Toast.makeText(MainActivity.this,
+                        "У вас последняя версия " + currentVersionName(),
+                        Toast.LENGTH_LONG).show();
             }
 
             @Override
