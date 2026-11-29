@@ -140,10 +140,19 @@ public class PlayerActivity extends Activity {
         DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(this)
                 .setEnableDecoderFallback(true);
 
-        LoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15000, 30000, 1000, 2000)
-                .setTargetBufferBytes(20 * 1024 * 1024)
-                .build();
+        // На слабых боксах (1 ГБ RAM) маленький буфер спасает от lowmemorykiller,
+        // на обычных приставках он наоборот вызывает рывки — там оставляем заводской.
+        LoadControl loadControl;
+        if (isLowRamDevice()) {
+            loadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15000, 30000, 1000, 2000)
+                    .setTargetBufferBytes(20 * 1024 * 1024)
+                    .build();
+        } else {
+            loadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(30000, 60000, 2500, 5000)
+                    .build();
+        }
 
         player = new ExoPlayer.Builder(this)
                 .setRenderersFactory(renderersFactory)
@@ -192,6 +201,19 @@ public class PlayerActivity extends Activity {
         player.setPlayWhenReady(true);
         player.prepare();
         watchdog.postDelayed(stallCheck, STALL_TIMEOUT_MS);
+    }
+
+    private boolean isLowRamDevice() {
+        if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.N_MR1) {
+            return true;
+        }
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            return am != null && am.isLowRamDevice();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static String originOf(String url) {
